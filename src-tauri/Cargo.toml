@@ -1,6 +1,6 @@
 [package]
 name = "motor-test-station"
-version = "2.4.0"
+version = "2.4.4"
 description = "STM32 Motor Test & Closed-Loop Torque Telemetry Workstation"
 authors = ["MotorTestStation"]
 edition = "2021"
