@@ -1,11 +1,16 @@
 /**
  * @file serial.js
- * @brief 现代 Web Serial 硬件串口驱动与高保真虚拟电机下位机仿真器
+ * @brief 现代 Web Serial 硬件串口驱动与近似虚拟电机仿真器
  * @version 0x01 (支持 0x81/0x82 协议与扭矩闭环状态机)
  */
 
 (function (global) {
     'use strict';
+
+    function resetMockPid(state) {
+        state.pidIntegral = 0.0;
+        state.pidPrevError = 0.0;
+    }
 
     class SerialManager {
         constructor(options = {}) {
@@ -26,6 +31,14 @@
             this.mockSeq = 0;
 
             // 仿真参数与控制量
+            const defaultParams = {
+                1: 1.0,    // Kp
+                2: 0.0,    // Ki
+                3: 0.0,    // Kd
+                4: 0.01,   // Q
+                5: 0.01,   // R
+                6: 3.0     // TorqueLimit
+            };
             this.mockState = {
                 vTarget: 0.0,
                 vCurrent: 0.0,
@@ -35,22 +48,8 @@
                 feedbackValid: true,
                 pidIntegral: 0.0,
                 pidPrevError: 0.0,
-                ramParams: {
-                    1: 1.0,    // Kp
-                    2: 0.05,   // Ki
-                    3: 0.01,   // Kd
-                    4: 0.01,   // Q
-                    5: 0.01,   // R
-                    6: 3.0     // TorqueLimit
-                },
-                flashParams: {
-                    1: 1.0,
-                    2: 0.05,
-                    3: 0.01,
-                    4: 0.01,
-                    5: 0.01,
-                    6: 3.0
-                }
+                ramParams: { ...defaultParams },
+                flashParams: defaultParams
             };
         }
 
@@ -198,42 +197,44 @@
             }
             this.isMocking = true;
 
-            // 复位仿真运行态
-            this.mockState.vTarget = 0.0;
-            this.mockState.vCurrent = 0.0;
-            this.mockState.torqueTarget = 0.0;
-            this.mockState.torqueCurrent = 0.0;
-            this.mockState.torqueEnabled = false;
-            this.mockState.feedbackValid = true;
-            this.mockState.pidIntegral = 0.0;
-            this.mockState.pidPrevError = 0.0;
+            // 仿真重启：从内存中的上次保存记录恢复参数，运行态始终归零。
+            const ms = this.mockState;
+            ms.ramParams = { ...ms.flashParams };
+            ms.vTarget = 0.0;
+            ms.vCurrent = 0.0;
+            ms.torqueTarget = 0.0;
+            ms.torqueCurrent = 0.0;
+            ms.torqueEnabled = false;
+            ms.feedbackValid = true;
+            resetMockPid(ms);
             this.mockSeq = 0;
 
             this.onStatusChange({ connected: true, type: 'mock' });
             this.onLog('info', '已启动【虚拟电机与下位机仿真器】(支持 0x81 测量与 0x82 闭环应答)');
 
-            // 50ms 一帧 (20Hz 遥测反馈)
+            // 50ms 一帧 (20Hz) 的近似模型，不模拟硬件时序或电气行为。
             this.mockTimer = setInterval(() => {
                 const ms = this.mockState;
 
-                // 若扭矩闭环开启，执行外环扭矩前馈 + PID 计算 (最新下位机固件架构)
                 if (ms.torqueEnabled && ms.feedbackValid) {
-                    const kp = ms.ramParams[1] || 1.0;
-                    const ki = ms.ramParams[2] || 0.05;
-                    const kd = ms.ramParams[3] || 0.01;
+                    if (ms.torqueTarget === 0.0) {
+                        resetMockPid(ms);
+                        ms.vTarget = 0.0;
+                    } else {
+                        const kp = ms.ramParams[1];
+                        const ki = ms.ramParams[2];
+                        const kd = ms.ramParams[3];
+                        const vff = Math.min(ms.torqueTarget / 0.5, MotorProtocol.MAX_VOLTAGE);
+                        const voltageLimit = Math.min(vff + 1.5, MotorProtocol.MAX_VOLTAGE);
 
-                    // 最新规范：前馈 Vff = min(T / 0.5, 18V)，动态电压上限增加 +1.5V 裕量避免电压不足
-                    const torquePerVolt = 0.5;
-                    const vff = ms.torqueTarget > 0 ? Math.min(ms.torqueTarget / torquePerVolt, MotorProtocol.MAX_VOLTAGE) : 0.0;
-                    const voltageLimit = ms.torqueTarget > 0 ? Math.min(vff + 1.5, MotorProtocol.MAX_VOLTAGE) : 0.0;
-
-                    const err = ms.torqueTarget - ms.torqueCurrent;
-                    ms.pidIntegral = Math.max(-voltageLimit, Math.min(voltageLimit, ms.pidIntegral + ki * err));
-                    const dErr = err - ms.pidPrevError;
-                    ms.pidPrevError = err;
-
-                    const pidOut = kp * err + ms.pidIntegral + kd * dErr + vff;
-                    ms.vTarget = Math.max(0.0, Math.min(voltageLimit, pidOut));
+                        const err = ms.torqueTarget - ms.torqueCurrent;
+                        const dErr = err - ms.pidPrevError;
+                        ms.pidPrevError = err;
+                        const pdWithFeedforward = Math.max(-voltageLimit, Math.min(voltageLimit, kp * err + kd * dErr + vff));
+                        ms.pidIntegral = Math.max(-voltageLimit - pdWithFeedforward,
+                            Math.min(voltageLimit - pdWithFeedforward, ms.pidIntegral + ki * err));
+                        ms.vTarget = Math.max(0.0, Math.min(voltageLimit, pdWithFeedforward + ms.pidIntegral));
+                    }
                 }
 
                 // 一阶惯性电压过渡仿真
@@ -310,7 +311,7 @@
                         // 软件停止
                         ms.torqueEnabled = false;
                         ms.vTarget = 0.0;
-                        ms.pidIntegral = 0.0;
+                        resetMockPid(ms);
                         result = mp.Result.Ok;
                         respVal = 0.0;
                     } else if (ms.torqueEnabled) {
@@ -328,7 +329,7 @@
                 case mp.CommandType.SetTorque: {
                     const reqT = dvIn.getFloat32(4, true);
                     const reserved = dvIn.getUint32(8, true);
-                    const limit = ms.ramParams[6] || 3.0;
+                    const limit = ms.ramParams[6];
                     if (reserved !== 0 || !Number.isFinite(reqT) || reqT < 0.0 || reqT > limit) {
                         result = mp.Result.InvalidValue;
                     } else {
@@ -344,22 +345,13 @@
                     const reserved = dvIn.getUint32(8, true);
                     if (reserved !== 0 || (enableArg !== 0 && enableArg !== 1)) {
                         result = mp.Result.InvalidValue;
-                    } else if (enableArg === 1) {
-                        if (!ms.feedbackValid) {
-                            result = mp.Result.NotReady;
-                        } else {
-                            ms.torqueEnabled = true;
-                            ms.pidIntegral = 0.0;
-                            ms.pidPrevError = 0.0;
-                            result = mp.Result.Ok;
-                            respVal = 1.0;
-                        }
+                    } else if (enableArg === 1 && !ms.feedbackValid) {
+                        result = mp.Result.NotReady;
                     } else {
-                        ms.torqueEnabled = false;
+                        ms.torqueEnabled = enableArg === 1;
                         ms.vTarget = 0.0;
-                        ms.pidIntegral = 0.0;
-                        result = mp.Result.Ok;
-                        respVal = 0.0;
+                        resetMockPid(ms);
+                        respVal = enableArg;
                     }
                     break;
                 }
@@ -380,9 +372,7 @@
                         if (paramId === 6) {
                             ms.torqueTarget = Math.min(ms.torqueTarget, val);
                         }
-                        // 复位 PID
-                        ms.pidIntegral = 0.0;
-                        ms.pidPrevError = 0.0;
+                        resetMockPid(ms);
                         result = mp.Result.Ok;
                         respVal = val;
                     }
@@ -406,7 +396,7 @@
                     const second = dvIn.getUint32(8, true);
                     if (first !== 0 || second !== 0) {
                         result = mp.Result.InvalidValue;
-                    } else if (ms.torqueEnabled || ms.vTarget > 0.05) {
+                    } else if (ms.torqueEnabled || ms.vTarget !== 0.0) {
                         result = mp.Result.OutputActive;
                         respVal = 0.0;
                     } else {

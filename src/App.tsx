@@ -86,6 +86,7 @@ import {
 
 const VOLTAGE_PRESETS = [0.0, 3.3, 5.0, 8.0, 10.0, 12.0, 15.0, 18.0];
 const TORQUE_PRESETS = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
+const FLASH_STORAGE_LOCK_FAILED = 9;
 type BottomDockMode = 'split' | 'params' | 'bus';
 
 export function App() {
@@ -178,6 +179,7 @@ export function App() {
   const transportRef = React.useRef<TransportManager | null>(null);
   const reqQueueRef = React.useRef<RequestQueue | null>(null);
   const unpackerRef = React.useRef<StreamUnpacker | null>(null);
+  const isSavingRef = React.useRef(false);
 
   const syncDeviceState = React.useCallback(async () => {
     const reqQueue = reqQueueRef.current;
@@ -312,6 +314,7 @@ export function App() {
             warning: false,
           });
           deviceSyncPendingRef.current = true;
+          if (st.mode === 'mock') setAppliedVoltage(0.0);
         }
       },
       onLog: (lvl, msg) => appendLog(lvl, msg),
@@ -353,7 +356,7 @@ export function App() {
       transport.disconnect();
       reqQueue.clear();
     };
-  }, [appendLog, setConnStatus, setPlatformInfo, setSerialPorts, setSelectedPort, setTelemetry, setTorqueEnabled, setFeedbackValid, setCommTimeoutWarning, syncDeviceState]);
+  }, [appendLog, setConnStatus, setPlatformInfo, setSerialPorts, setSelectedPort, setTelemetry, setAppliedVoltage, setTorqueEnabled, setFeedbackValid, setCommTimeoutWarning, syncDeviceState]);
 
   const handleRefreshPorts = async () => {
     const ports = await listNativeSerialPorts();
@@ -437,7 +440,12 @@ export function App() {
       const reqQueue = reqQueueRef.current;
       if (!reqQueue) return false;
       const fVal = Math.fround(Math.max(0.0, Math.min(MAX_VOLTAGE, Number(v) || 0.0)));
-      if (torqueEnabled && fVal > 0.0) {
+      const stopping = fVal === 0.0;
+      if (!stopping && isSavingRef.current) {
+        appendLog('warn', '拒绝下发：Flash 保存过程中禁止非零手动电压');
+        return false;
+      }
+      if (!stopping && torqueEnabled) {
         appendLog('warn', '拒绝下发：扭矩闭环开启中，禁止非零手动电压');
         return false;
       }
@@ -449,18 +457,20 @@ export function App() {
         if (resp.result === Result.Ok) {
           const accepted = Math.fround(resp.value);
           setAppliedVoltage(accepted);
-          if (fVal === 0.0) {
+          if (stopping) {
             setTorqueEnabled(false);
+            appendLog('info', '停机已确认：电压目标为 0.00 V，闭环已关闭');
+          } else {
+            appendLog('info', `电压目标已生效: ${accepted.toFixed(2)} V`);
           }
-          appendLog('info', `电压目标已生效: ${accepted.toFixed(2)} V`);
           return true;
         } else {
-          appendLog('warn', `电压未生效: ${resp.resultName}`);
+          appendLog('warn', `${stopping ? '停机未确认' : '电压未生效'}: ${resp.resultName}`);
           return false;
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        appendLog('error', `电压下发异常: ${msg}`);
+        appendLog('error', `${stopping ? '停机未确认' : '电压下发异常'}: ${msg}`);
         return false;
       }
     },
@@ -477,7 +487,7 @@ export function App() {
       clearTimeout(autoSyncTimerRef.current);
       autoSyncTimerRef.current = undefined;
       sendTargetVoltage(clamped);
-    } else if (autoSyncVoltage) {
+    } else if (autoSyncVoltage && !isSavingRef.current) {
       if (autoSyncTimerRef.current === undefined) {
         autoSyncTimerRef.current = window.setTimeout(() => {
           autoSyncTimerRef.current = undefined;
@@ -524,6 +534,10 @@ export function App() {
   const isTogglingLoopRef = React.useRef(false);
   const handleSetTorqueLoopEnabled = async (enable: boolean) => {
     if (isTogglingLoopRef.current) return;
+    if (enable && isSavingRef.current) {
+      appendLog('warn', '拒绝启动闭环：正在保存 Flash');
+      return;
+    }
     const reqQueue = reqQueueRef.current;
     if (!reqQueue) return;
     try {
@@ -533,21 +547,27 @@ export function App() {
           appendLog('warn', '扭矩目标下发失败，已中止闭环启动');
           return;
         }
+        if (isSavingRef.current) {
+          appendLog('warn', '已中止闭环启动：正在保存 Flash');
+          return;
+        }
       }
       const resp = await reqQueue.enqueue(CommandType.SetTorqueEnabled, (seq) =>
         encodeSetTorqueEnabled(enable, seq)
       );
       if (resp.result === Result.Ok) {
-        if (!enable) {
+        if (enable) {
+          appendLog('info', '扭矩闭环已【开启】');
+        } else {
           setAppliedVoltage(0.0);
+          appendLog('info', '扭矩闭环已【关闭】，停机已确认');
         }
-        appendLog('info', `扭矩闭环已${enable ? '【开启】' : '【关闭】'}`);
       } else {
-        appendLog('warn', `闭环切换失败: ${resp.resultName}`);
+        appendLog('warn', `${enable ? '闭环启动失败' : '停机未确认'}: ${resp.resultName}`);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      appendLog('error', `闭环切换异常: ${msg}`);
+      appendLog('error', `${enable ? '闭环启动异常' : '停机未确认'}: ${msg}`);
     } finally {
       isTogglingLoopRef.current = false;
     }
@@ -664,7 +684,6 @@ export function App() {
     }
   };
 
-  const isSavingRef = React.useRef(false);
   const handleSafeSaveFlash = async () => {
     if (isSavingRef.current) return;
     const reqQueue = reqQueueRef.current;
@@ -692,6 +711,8 @@ export function App() {
     }
 
     isSavingRef.current = true;
+    clearTimeout(autoSyncTimerRef.current);
+    autoSyncTimerRef.current = undefined;
     setFlashSaveStatus({ text: '正在写入 Flash...', tone: 'saving' });
     let step = 'stop';
     try {
@@ -700,7 +721,7 @@ export function App() {
         encodeSetVoltage(0.0, seq)
       );
       if (stopResp.result !== Result.Ok) {
-        throw new Error(`停机前置失败: ${stopResp.resultName}`);
+        throw new Error(stopResp.resultName);
       }
       setAppliedVoltage(0.0);
       setTorqueEnabled(false);
@@ -749,20 +770,34 @@ export function App() {
         3000
       );
 
-      const storageCode = Math.round(saveResp.value);
-      const storageMsg = StorageCodeNames[storageCode] || `Code ${storageCode}`;
+      if (saveResp.result === Result.OutputActive) {
+        appendLog('error', `Flash 保存前置失败：输出未停止 (${saveResp.resultName})`);
+        setFlashSaveStatus({ text: '输出未停止', tone: 'error' });
+        return;
+      }
+      if (saveResp.result !== Result.Ok && saveResp.result !== Result.StorageError) {
+        throw new Error(saveResp.resultName);
+      }
+
+      const storageCode = saveResp.value;
+      const storageMsg = StorageCodeNames[storageCode] ?? `Code ${storageCode}`;
 
       if (saveResp.result === Result.Ok && storageCode === 0) {
         appendLog('info', `[Flash 4/4] Flash 烧录校验成功 (${storageMsg})`);
         setFlashSaveStatus({ text: '已存 Flash', tone: 'saved' });
+      } else if (saveResp.result === Result.StorageError && storageCode === FLASH_STORAGE_LOCK_FAILED) {
+        appendLog('error', `[Flash 4/4] 记录已通过回读校验，但未确认 Flash 重新上锁 (${storageMsg})`);
+        setFlashSaveStatus({ text: '已回读，未确认上锁', tone: 'error' });
       } else {
-        throw new Error(`存储返回错误: ${saveResp.resultName} / ${storageMsg}`);
+        throw new Error(`存储返回错误: ${storageMsg}`);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      appendLog('error', `Flash 保存中断: ${msg}`);
+      appendLog('error', `Flash 保存中断: ${step === 'stop' ? '停机未确认: ' : ''}${msg}`);
       if (step === 'save_flash' && msg.includes('Timeout')) {
         setFlashSaveStatus({ text: '结果未知', tone: 'unknown' });
+      } else if (step === 'stop') {
+        setFlashSaveStatus({ text: '停机未确认', tone: 'error' });
       } else {
         setFlashSaveStatus({ text: '保存失败', tone: 'error' });
       }
@@ -1666,8 +1701,8 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    appendLog('warn', '【软件停机】请求 0.00 V 停机');
                     updateVoltageDraft(0.0, true);
-                    appendLog('warn', '【软件停机】发送 0.00V 停止输出');
                   }}
                   className="flex h-11 items-center justify-center gap-2 rounded-xl bg-red-600 text-sm font-semibold text-white hover:bg-red-700 cursor-pointer transition-colors"
                 >
@@ -1689,7 +1724,7 @@ export function App() {
                       ) : (
                         <ShieldAlert className="h-3.5 w-3.5 text-slate-400" />
                       )}
-                      {torqueEnabled ? '闭环运行中 (100Hz)' : '扭矩闭环待机'}
+                      {torqueEnabled ? '闭环运行中' : '扭矩闭环待机'}
                     </span>
                     <span
                       className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium ${
@@ -1934,8 +1969,8 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    appendLog('warn', '【紧急停机】请求 0.00 V 停机');
                     sendTargetVoltage(0.0);
-                    appendLog('warn', '【紧急停机】下发 0.00V 关闭闭环并停止 PWM');
                   }}
                   className="flex h-11.5 w-full items-center justify-center gap-2 rounded-xl bg-red-600 text-sm font-semibold text-white hover:bg-red-700 cursor-pointer active:scale-[0.98] transition-all"
                 >

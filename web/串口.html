@@ -1353,7 +1353,7 @@ select:focus, input:focus {
                         <div class="quick-step-row">
                             <button type="button" class="quick-step-btn" onclick="document.getElementById('inputVoltage').value = Math.max(0, parseFloat(document.getElementById('inputVoltage').value || 0) - 1.0).toFixed(2); document.getElementById('inputVoltage').dispatchEvent(new Event('change'));">-1.0V</button>
                             <button type="button" class="quick-step-btn" onclick="document.getElementById('inputVoltage').value = Math.max(0, parseFloat(document.getElementById('inputVoltage').value || 0) - 0.5).toFixed(2); document.getElementById('inputVoltage').dispatchEvent(new Event('change'));">-0.5V</button>
-                            <button type="button" class="quick-step-btn" onclick="document.getElementById('inputVoltage').value = Math.min(18, parseFloat(document.getElementById('inputVoltage').value || 0) + 0.5).toFixed(2); document.getElementById('inputVoltage').dispatchEvent(new Event('change'));">+1.5V</button>
+                            <button type="button" class="quick-step-btn" onclick="document.getElementById('inputVoltage').value = Math.min(18, parseFloat(document.getElementById('inputVoltage').value || 0) + 0.5).toFixed(2); document.getElementById('inputVoltage').dispatchEvent(new Event('change'));">+0.5V</button>
                             <button type="button" class="quick-step-btn" onclick="document.getElementById('inputVoltage').value = Math.min(18, parseFloat(document.getElementById('inputVoltage').value || 0) + 1.0).toFixed(2); document.getElementById('inputVoltage').dispatchEvent(new Event('change'));">+1.0V</button>
                         </div>
                     </div>
@@ -1487,7 +1487,7 @@ select:focus, input:focus {
                     </div>
                     <div>
                         <button type="button" id="btnStopTorque" class="btn btn-danger" style="width: 100%;">
-                            ⛔ 紧急停机 (关闭闭环并归零)
+                            ⛔ 软件停机 (关闭闭环并归零)
                         </button>
                     </div>
                 </div>
@@ -1531,10 +1531,10 @@ select:focus, input:focus {
                     <div class="param-card">
                         <div class="param-header">
                             <span class="param-name">2. Ki</span>
-                            <span class="param-badge-ram" id="ramKi">0.05</span>
+                            <span class="param-badge-ram" id="ramKi">0.00</span>
                         </div>
                         <div class="param-input-wrap">
-                            <input type="number" id="paramKi" class="param-input" step="0.01" min="0" value="0.05">
+                            <input type="number" id="paramKi" class="param-input" step="0.01" min="0" value="0.00">
                         </div>
                         <div class="param-desc">扭矩 PID 离散积分增益</div>
                     </div>
@@ -1542,10 +1542,10 @@ select:focus, input:focus {
                     <div class="param-card">
                         <div class="param-header">
                             <span class="param-name">3. Kd</span>
-                            <span class="param-badge-ram" id="ramKd">0.01</span>
+                            <span class="param-badge-ram" id="ramKd">0.00</span>
                         </div>
                         <div class="param-input-wrap">
-                            <input type="number" id="paramKd" class="param-input" step="0.01" min="0" value="0.01">
+                            <input type="number" id="paramKd" class="param-input" step="0.01" min="0" value="0.00">
                         </div>
                         <div class="param-desc">扭矩 PID 离散微分增益</div>
                     </div>
@@ -2208,12 +2208,17 @@ select:focus, input:focus {
 // Embedded: serial.js
 /**
  * @file serial.js
- * @brief 现代 Web Serial 硬件串口驱动与高保真虚拟电机下位机仿真器
+ * @brief 现代 Web Serial 硬件串口驱动与近似虚拟电机仿真器
  * @version 0x01 (支持 0x81/0x82 协议与扭矩闭环状态机)
  */
 
 (function (global) {
     'use strict';
+
+    function resetMockPid(state) {
+        state.pidIntegral = 0.0;
+        state.pidPrevError = 0.0;
+    }
 
     class SerialManager {
         constructor(options = {}) {
@@ -2234,6 +2239,14 @@ select:focus, input:focus {
             this.mockSeq = 0;
 
             // 仿真参数与控制量
+            const defaultParams = {
+                1: 1.0,    // Kp
+                2: 0.0,    // Ki
+                3: 0.0,    // Kd
+                4: 0.01,   // Q
+                5: 0.01,   // R
+                6: 3.0     // TorqueLimit
+            };
             this.mockState = {
                 vTarget: 0.0,
                 vCurrent: 0.0,
@@ -2243,22 +2256,8 @@ select:focus, input:focus {
                 feedbackValid: true,
                 pidIntegral: 0.0,
                 pidPrevError: 0.0,
-                ramParams: {
-                    1: 1.0,    // Kp
-                    2: 0.05,   // Ki
-                    3: 0.01,   // Kd
-                    4: 0.01,   // Q
-                    5: 0.01,   // R
-                    6: 3.0     // TorqueLimit
-                },
-                flashParams: {
-                    1: 1.0,
-                    2: 0.05,
-                    3: 0.01,
-                    4: 0.01,
-                    5: 0.01,
-                    6: 3.0
-                }
+                ramParams: { ...defaultParams },
+                flashParams: defaultParams
             };
         }
 
@@ -2406,42 +2405,44 @@ select:focus, input:focus {
             }
             this.isMocking = true;
 
-            // 复位仿真运行态
-            this.mockState.vTarget = 0.0;
-            this.mockState.vCurrent = 0.0;
-            this.mockState.torqueTarget = 0.0;
-            this.mockState.torqueCurrent = 0.0;
-            this.mockState.torqueEnabled = false;
-            this.mockState.feedbackValid = true;
-            this.mockState.pidIntegral = 0.0;
-            this.mockState.pidPrevError = 0.0;
+            // 仿真重启：从内存中的上次保存记录恢复参数，运行态始终归零。
+            const ms = this.mockState;
+            ms.ramParams = { ...ms.flashParams };
+            ms.vTarget = 0.0;
+            ms.vCurrent = 0.0;
+            ms.torqueTarget = 0.0;
+            ms.torqueCurrent = 0.0;
+            ms.torqueEnabled = false;
+            ms.feedbackValid = true;
+            resetMockPid(ms);
             this.mockSeq = 0;
 
             this.onStatusChange({ connected: true, type: 'mock' });
             this.onLog('info', '已启动【虚拟电机与下位机仿真器】(支持 0x81 测量与 0x82 闭环应答)');
 
-            // 50ms 一帧 (20Hz 遥测反馈)
+            // 50ms 一帧 (20Hz) 的近似模型，不模拟硬件时序或电气行为。
             this.mockTimer = setInterval(() => {
                 const ms = this.mockState;
 
-                // 若扭矩闭环开启，执行外环扭矩前馈 + PID 计算 (最新下位机固件架构)
                 if (ms.torqueEnabled && ms.feedbackValid) {
-                    const kp = ms.ramParams[1] || 1.0;
-                    const ki = ms.ramParams[2] || 0.05;
-                    const kd = ms.ramParams[3] || 0.01;
+                    if (ms.torqueTarget === 0.0) {
+                        resetMockPid(ms);
+                        ms.vTarget = 0.0;
+                    } else {
+                        const kp = ms.ramParams[1];
+                        const ki = ms.ramParams[2];
+                        const kd = ms.ramParams[3];
+                        const vff = Math.min(ms.torqueTarget / 0.5, MotorProtocol.MAX_VOLTAGE);
+                        const voltageLimit = Math.min(vff + 1.5, MotorProtocol.MAX_VOLTAGE);
 
-                    // 最新规范：前馈 Vff = min(T / 0.5, 18V)，动态电压上限增加 +1.5V 裕量避免电压不足
-                    const torquePerVolt = 0.5;
-                    const vff = ms.torqueTarget > 0 ? Math.min(ms.torqueTarget / torquePerVolt, MotorProtocol.MAX_VOLTAGE) : 0.0;
-                    const voltageLimit = ms.torqueTarget > 0 ? Math.min(vff + 1.5, MotorProtocol.MAX_VOLTAGE) : 0.0;
-
-                    const err = ms.torqueTarget - ms.torqueCurrent;
-                    ms.pidIntegral = Math.max(-voltageLimit, Math.min(voltageLimit, ms.pidIntegral + ki * err));
-                    const dErr = err - ms.pidPrevError;
-                    ms.pidPrevError = err;
-
-                    const pidOut = kp * err + ms.pidIntegral + kd * dErr + vff;
-                    ms.vTarget = Math.max(0.0, Math.min(voltageLimit, pidOut));
+                        const err = ms.torqueTarget - ms.torqueCurrent;
+                        const dErr = err - ms.pidPrevError;
+                        ms.pidPrevError = err;
+                        const pdWithFeedforward = Math.max(-voltageLimit, Math.min(voltageLimit, kp * err + kd * dErr + vff));
+                        ms.pidIntegral = Math.max(-voltageLimit - pdWithFeedforward,
+                            Math.min(voltageLimit - pdWithFeedforward, ms.pidIntegral + ki * err));
+                        ms.vTarget = Math.max(0.0, Math.min(voltageLimit, pdWithFeedforward + ms.pidIntegral));
+                    }
                 }
 
                 // 一阶惯性电压过渡仿真
@@ -2518,7 +2519,7 @@ select:focus, input:focus {
                         // 软件停止
                         ms.torqueEnabled = false;
                         ms.vTarget = 0.0;
-                        ms.pidIntegral = 0.0;
+                        resetMockPid(ms);
                         result = mp.Result.Ok;
                         respVal = 0.0;
                     } else if (ms.torqueEnabled) {
@@ -2536,7 +2537,7 @@ select:focus, input:focus {
                 case mp.CommandType.SetTorque: {
                     const reqT = dvIn.getFloat32(4, true);
                     const reserved = dvIn.getUint32(8, true);
-                    const limit = ms.ramParams[6] || 3.0;
+                    const limit = ms.ramParams[6];
                     if (reserved !== 0 || !Number.isFinite(reqT) || reqT < 0.0 || reqT > limit) {
                         result = mp.Result.InvalidValue;
                     } else {
@@ -2552,22 +2553,13 @@ select:focus, input:focus {
                     const reserved = dvIn.getUint32(8, true);
                     if (reserved !== 0 || (enableArg !== 0 && enableArg !== 1)) {
                         result = mp.Result.InvalidValue;
-                    } else if (enableArg === 1) {
-                        if (!ms.feedbackValid) {
-                            result = mp.Result.NotReady;
-                        } else {
-                            ms.torqueEnabled = true;
-                            ms.pidIntegral = 0.0;
-                            ms.pidPrevError = 0.0;
-                            result = mp.Result.Ok;
-                            respVal = 1.0;
-                        }
+                    } else if (enableArg === 1 && !ms.feedbackValid) {
+                        result = mp.Result.NotReady;
                     } else {
-                        ms.torqueEnabled = false;
+                        ms.torqueEnabled = enableArg === 1;
                         ms.vTarget = 0.0;
-                        ms.pidIntegral = 0.0;
-                        result = mp.Result.Ok;
-                        respVal = 0.0;
+                        resetMockPid(ms);
+                        respVal = enableArg;
                     }
                     break;
                 }
@@ -2588,9 +2580,7 @@ select:focus, input:focus {
                         if (paramId === 6) {
                             ms.torqueTarget = Math.min(ms.torqueTarget, val);
                         }
-                        // 复位 PID
-                        ms.pidIntegral = 0.0;
-                        ms.pidPrevError = 0.0;
+                        resetMockPid(ms);
                         result = mp.Result.Ok;
                         respVal = val;
                     }
@@ -2614,7 +2604,7 @@ select:focus, input:focus {
                     const second = dvIn.getUint32(8, true);
                     if (first !== 0 || second !== 0) {
                         result = mp.Result.InvalidValue;
-                    } else if (ms.torqueEnabled || ms.vTarget > 0.05) {
+                    } else if (ms.torqueEnabled || ms.vTarget !== 0.0) {
                         result = mp.Result.OutputActive;
                         respVal = 0.0;
                     } else {
@@ -3195,6 +3185,7 @@ select:focus, input:focus {
     let isFeedbackValid = false;
     let activeMode = 'voltage'; // 'voltage' | 'torque'
     let deviceSyncPending = false;
+    let isExecutingSave = false;
 
     // 帧率与极值统计
     let liveFpsCounter = 0;
@@ -3209,8 +3200,8 @@ select:focus, input:focus {
     // 参数 RAM 缓存 (6项下位机参数，均按 IEEE 754 float32 存储)
     const ramParams = {
         1: Math.fround(1.0),   // Kp
-        2: Math.fround(0.05),  // Ki
-        3: Math.fround(0.01),  // Kd
+        2: Math.fround(0.0),   // Ki
+        3: Math.fround(0.0),   // Kd
         4: Math.fround(0.01),  // Q
         5: Math.fround(0.01),  // R
         6: Math.fround(3.0)    // TorqueLimit
@@ -3508,7 +3499,7 @@ select:focus, input:focus {
         if (!status.connected) {
             el.statusDot.className = 'status-dot';
             // 严格遵守 HANDOFF.md §1：断开串口不会自动停机，不能显示成“已停机”
-            const hadActiveOutput = isTorqueEnabled || appliedTargetV > 0.01;
+            const hadActiveOutput = isTorqueEnabled || appliedTargetV > 0.0;
             el.statusText.textContent = hadActiveOutput
                 ? '串口已断开 (注意: 下位机未自动停机!)'
                 : '未连接 (串口断开)';
@@ -3541,6 +3532,11 @@ select:focus, input:focus {
             el.btnMock.classList.remove('btn-outline');
             el.btnMock.classList.add('btn-danger');
             el.btnMock.textContent = '停止仿真';
+            appliedTargetV = 0.0;
+            appliedTargetTorque = 0.0;
+            updateLoopStatusUI(false, true);
+            updateVoltageSyncBadge();
+            updateTorqueSyncBadge();
         } else {
             el.statusDot.className = 'status-dot connected';
             el.statusText.textContent = `已连接硬件 (${status.baudRate || 115200} 8N1)`;
@@ -3808,6 +3804,10 @@ select:focus, input:focus {
 
     async function sendTargetVoltage(v) {
         const fVal = Math.fround(Math.max(0.0, Math.min(MotorProtocol.MAX_VOLTAGE, Number(v) || 0.0)));
+        if (isExecutingSave && fVal > 0.0) {
+            log('warn', '下发被拒绝：正在安全保存 Flash，禁止发送非零手动电压');
+            return false;
+        }
         if (isTorqueEnabled && fVal > 0.0) {
             log('warn', '下发被拒绝：当前扭矩闭环处于开启状态，禁止发送非零手动电压');
             return false;
@@ -3822,14 +3822,14 @@ select:focus, input:focus {
                     updateLoopStatusUI(false, resp.feedbackValid);
                 }
                 updateVoltageSyncBadge();
-                log('info', `电压目标已生效: ${appliedTargetV.toFixed(2)} V`);
+                log('info', fVal === 0.0 ? '软件停机已确认 (0.00 V)' : `电压目标已生效: ${appliedTargetV.toFixed(2)} V`);
                 return true;
             } else {
-                log('warn', `电压设置未生效: ${resp.resultName}`);
+                log('warn', `${fVal === 0.0 ? '软件停机未确认' : '电压设置未生效'}: ${resp.resultName}`);
                 return false;
             }
         } catch (err) {
-            log('error', `设置电压异常: ${err.message}`);
+            log('error', `${fVal === 0.0 ? '软件停机未确认' : '设置电压异常'}: ${err.message}`);
             return false;
         }
     }
@@ -3888,12 +3888,20 @@ select:focus, input:focus {
      * 开启或关闭扭矩闭环 (遵循 HANDOFF.md §6：开启前先下发用户确认的目标扭矩)
      */
     async function setTorqueLoopEnabled(enabled) {
+        if (enabled && isExecutingSave) {
+            log('warn', '正在安全保存 Flash，禁止开启扭矩闭环');
+            return;
+        }
         try {
             if (enabled) {
                 // 先下发当前用户确认的目标扭矩，等待成功应答后再开启闭环
                 const targetOk = await sendTargetTorque(draftTargetTorque);
                 if (!targetOk) {
                     log('warn', '目标扭矩下发未成功，已中止开启扭矩闭环');
+                    return;
+                }
+                if (isExecutingSave) {
+                    log('warn', '正在安全保存 Flash，禁止开启扭矩闭环');
                     return;
                 }
             }
@@ -3904,16 +3912,15 @@ select:focus, input:focus {
                     appliedTargetV = 0.0;
                     updateVoltageSyncBadge();
                 }
-                log('info', `扭矩闭环已成功${enabled ? '【开启】' : '【关闭】'}`);
+                log('info', enabled ? '扭矩闭环已成功开启' : '扭矩闭环已关闭，软件停机已确认');
             } else {
-                log('warn', `扭矩闭环切换失败: ${resp.resultName}`);
+                log('warn', `${enabled ? '开启扭矩闭环失败' : '软件停机未确认'}: ${resp.resultName}`);
             }
         } catch (err) {
-            log('error', `切换闭环异常: ${err.message}`);
+            log('error', `${enabled ? '开启扭矩闭环异常' : '软件停机未确认'}: ${err.message}`);
         }
     }
 
-    let isExecutingSave = false;
     async function executeSafeSaveFlash() {
         if (isExecutingSave) return;
         if (!serial.isConnected && !serial.isMocking) {
@@ -3946,6 +3953,10 @@ select:focus, input:focus {
         }
 
         isExecutingSave = true;
+        if (autoSyncThrottleTimer && latestAutoSyncTarget > 0.0) {
+            clearTimeout(autoSyncThrottleTimer);
+            autoSyncThrottleTimer = null;
+        }
         if (el.btnSaveFlash) {
             el.btnSaveFlash.disabled = true;
             el.btnSaveFlash.textContent = '正在保存到 Flash...';
@@ -3961,7 +3972,7 @@ select:focus, input:focus {
             log('info', '【保存流程 1/4】发送软件停止指令 (SetVoltage 0V)，等待停机应答...');
             const stopResp = await reqQueue.enqueue(MotorProtocol.CommandType.SetVoltage, (seq) => MotorProtocol.encodeSetVoltage(0.0, seq));
             if (stopResp.result !== MotorProtocol.Result.Ok) {
-                throw new Error(`停止输出失败: ${stopResp.resultName}`);
+                throw new Error(`软件停机未确认: ${stopResp.resultName}`);
             }
             appliedTargetV = 0.0;
             updateVoltageSyncBadge();
@@ -4008,32 +4019,48 @@ select:focus, input:focus {
                 3000
             );
 
-            const storageCode = Math.round(saveResp.value);
-            const storageMsg = MotorProtocol.StorageCodeNames[storageCode] || `Code ${storageCode}`;
+            const { Result, StorageCodeNames } = MotorProtocol;
+            if (saveResp.result === Result.OutputActive) {
+                throw new Error('未满足保存前置条件：下位机未确认输出已停止，未执行 Flash 保存');
+            }
+            if (saveResp.result !== Result.Ok && saveResp.result !== Result.StorageError) {
+                throw new Error(`Flash 保存被拒绝: ${saveResp.resultName}`);
+            }
 
-            if (saveResp.result === MotorProtocol.Result.Ok && storageCode === 0) {
-                log('info', `【保存流程 4/4】🎉 Flash 保存成功！(存储状态: ${storageMsg})`);
-                if (el.flashSaveBadge) {
-                    el.flashSaveBadge.textContent = '✓ 已保存到下位机 Flash';
-                    el.flashSaveBadge.style.color = 'var(--color-success)';
+            const storageCode = saveResp.value;
+            const storageMsg = StorageCodeNames[storageCode] || `Code ${storageCode}`;
+            if (saveResp.result === Result.StorageError) {
+                if (storageCode === 9) { // LockFailed
+                    const warning = 'Flash 记录已通过回读校验，但未确认 Flash 已重新上锁';
+                    log('warn', `【保存流程 4/4】${warning}`);
+                    if (el.flashSaveBadge) {
+                        el.flashSaveBadge.textContent = '⚠️ 已回读校验，Flash 上锁未确认';
+                        el.flashSaveBadge.style.color = 'var(--color-warning)';
+                    }
+                    alert(warning);
+                    return;
                 }
-                alert('🎉 下位机全部 6 项参数已成功持久化保存到 Flash！');
-            } else {
-                throw new Error(`Flash 存储返回异常: Result=${saveResp.resultName}, 存储码=${storageMsg}`);
+                throw new Error(`Flash 存储错误: ${storageCode === 0 ? '返回了不一致的存储码 0' : storageMsg}`);
             }
-        } catch (err) {
-            log('error', `保存中止: ${err.message}`);
+            if (storageCode !== 0) {
+                throw new Error(`Flash 保存应答的存储码不一致: ${storageMsg}`);
+            }
+
+            log('info', `【保存流程 4/4】🎉 Flash 保存成功！(存储状态: ${storageMsg})`);
             if (el.flashSaveBadge) {
-                if (step === 'save_flash' && String(err.message).includes('Timeout')) {
-                    // 严格遵循 HANDOFF.md §6 line 201：保存应答丢失时显示“结果未知”，提示人工确认，禁止盲目重试
-                    el.flashSaveBadge.textContent = '⚠️ 结果未知 (请人工核对)';
-                    el.flashSaveBadge.style.color = 'var(--color-warning)';
-                } else {
-                    el.flashSaveBadge.textContent = '✕ 保存未完成';
-                    el.flashSaveBadge.style.color = 'var(--color-error)';
-                }
+                el.flashSaveBadge.textContent = '✓ 已保存到下位机 Flash';
+                el.flashSaveBadge.style.color = 'var(--color-success)';
             }
-            alert(`保存未完成: ${err.message}`);
+            alert('🎉 下位机全部 6 项参数已成功持久化保存到 Flash！');
+        } catch (err) {
+            const unknown = step === 'save_flash' && String(err.message).includes('Timeout');
+            const message = unknown ? 'Flash 保存结果未知：未收到应答，请人工核对，不要盲目重试。' : `保存未完成: ${err.message}`;
+            log(unknown ? 'warn' : 'error', message);
+            if (el.flashSaveBadge) {
+                el.flashSaveBadge.textContent = unknown ? '⚠️ 结果未知 (请人工核对)' : '✕ 保存未完成';
+                el.flashSaveBadge.style.color = unknown ? 'var(--color-warning)' : 'var(--color-error)';
+            }
+            alert(message);
         } finally {
             isExecutingSave = false;
             if (el.btnSaveFlash) {
@@ -4048,6 +4075,7 @@ select:focus, input:focus {
     let latestAutoSyncTarget = 0.0;
     function triggerAutoSyncVoltage(val) {
         if (!el.chkAutoSync || !el.chkAutoSync.checked) return;
+        if (isExecutingSave && val > 0.0) return;
         latestAutoSyncTarget = val;
         if (autoSyncThrottleTimer) return;
         autoSyncThrottleTimer = setTimeout(() => {
@@ -4334,7 +4362,7 @@ select:focus, input:focus {
         if (el.btnStopTorque) {
             el.btnStopTorque.addEventListener('click', () => {
                 sendTargetVoltage(0.0);
-                log('warn', '【执行紧急软件停机】发送 0.00V 关闭扭矩闭环并停止 PWM');
+                log('warn', '【执行软件停机】下发目标电压 0.00 V，等待下位机确认');
             });
         }
 

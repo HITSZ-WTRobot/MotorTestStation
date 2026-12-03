@@ -1,6 +1,6 @@
 /**
  * @file transport.ts
- * @brief 三端通用串口传输引擎 (Tauri Native Rust SerialPort + Web Serial API + 高保真下位机仿真器)
+ * @brief 三端通用串口传输引擎 (Tauri Native Rust SerialPort + Web Serial API + 下位机仿真器)
  */
 
 import { invoke } from '@tauri-apps/api/core';
@@ -107,6 +107,15 @@ export async function listNativeSerialPorts(): Promise<SerialPortInfo[]> {
 
 export type LogLevel = 'tx' | 'rx' | 'info' | 'warn' | 'error';
 
+const MOCK_DEFAULT_PARAMS: Record<number, number> = {
+  1: 1.0,
+  2: 0.0,
+  3: 0.0,
+  4: 0.01,
+  5: 0.01,
+  6: 3.0,
+};
+
 export class TransportManager {
   public mode: 'disconnected' | 'native' | 'webserial' | 'mock' = 'disconnected';
   public isConnected = false;
@@ -129,22 +138,8 @@ export class TransportManager {
     feedbackValid: true,
     pidIntegral: 0.0,
     pidPrevError: 0.0,
-    ramParams: {
-      1: 1.0,
-      2: 0.05,
-      3: 0.01,
-      4: 0.01,
-      5: 0.01,
-      6: 3.0,
-    } as Record<number, number>,
-    flashParams: {
-      1: 1.0,
-      2: 0.05,
-      3: 0.01,
-      4: 0.01,
-      5: 0.01,
-      6: 3.0,
-    } as Record<number, number>,
+    ramParams: { ...MOCK_DEFAULT_PARAMS },
+    flashParams: null as Record<number, number> | null,
   };
 
   constructor(
@@ -288,7 +283,7 @@ export class TransportManager {
   }
 
   /**
-   * 3. 启动高保真虚拟下位机模拟器 (Mock Mode)
+   * 3. 启动虚拟下位机模拟器 (Mock Mode)
    */
   public async startMock(): Promise<void> {
     await this.disconnect();
@@ -301,6 +296,7 @@ export class TransportManager {
     this.mockState.feedbackValid = true;
     this.mockState.pidIntegral = 0.0;
     this.mockState.pidPrevError = 0.0;
+    this.mockState.ramParams = { ...(this.mockState.flashParams ?? MOCK_DEFAULT_PARAMS) };
     this.mockSeq = 0;
 
     this.isConnected = true;
@@ -312,7 +308,7 @@ export class TransportManager {
     });
     this.callbacks.onLog(
       'info',
-      '已启动【高保真 STM32 虚拟下位机仿真器】(支持前馈 Vff=T/0.5、动态上限 Vmax=Vff+1.5V 与 6 参数读写)'
+      '已启动 STM32 虚拟下位机 (近似响应，支持前馈、动态电压上限与 6 参数读写)'
     );
 
     this.mockTimer = window.setInterval(() => {
@@ -324,21 +320,24 @@ export class TransportManager {
           ms.pidPrevError = 0.0;
           ms.vTarget = 0.0;
         } else {
-          const kp = ms.ramParams[1] ?? 1.0;
-          const ki = ms.ramParams[2] ?? 0.05;
-          const kd = ms.ramParams[3] ?? 0.01;
+          const kp = ms.ramParams[1] ?? MOCK_DEFAULT_PARAMS[1];
+          const ki = ms.ramParams[2] ?? MOCK_DEFAULT_PARAMS[2];
+          const kd = ms.ramParams[3] ?? MOCK_DEFAULT_PARAMS[3];
 
           const torquePerVolt = 0.5;
           const vff = Math.min(ms.torqueTarget / torquePerVolt, MAX_VOLTAGE);
           const voltageLimit = Math.min(vff + 1.5, MAX_VOLTAGE);
 
           const err = ms.torqueTarget - ms.torqueCurrent;
-          ms.pidIntegral = Math.max(-voltageLimit, Math.min(voltageLimit, ms.pidIntegral + ki * err));
           const dErr = err - ms.pidPrevError;
           ms.pidPrevError = err;
 
-          const pidOut = kp * err + ms.pidIntegral + kd * dErr + vff;
-          ms.vTarget = Math.max(0.0, Math.min(voltageLimit, pidOut));
+          const pdWithFeedforward = Math.max(-voltageLimit, Math.min(voltageLimit, kp * err + kd * dErr + vff));
+          ms.pidIntegral = Math.max(
+            -voltageLimit - pdWithFeedforward,
+            Math.min(voltageLimit - pdWithFeedforward, ms.pidIntegral + ki * err)
+          );
+          ms.vTarget = Math.max(0.0, Math.min(voltageLimit, pdWithFeedforward + ms.pidIntegral));
         }
       }
 
@@ -487,6 +486,7 @@ export class TransportManager {
           ms.torqueEnabled = false;
           ms.vTarget = 0.0;
           ms.pidIntegral = 0.0;
+          ms.pidPrevError = 0.0;
           result = Result.Ok;
           respVal = 0.0;
         } else if (ms.torqueEnabled) {
@@ -503,7 +503,7 @@ export class TransportManager {
       case CommandType.SetTorque: {
         const reqT = dvIn.getFloat32(4, true);
         const reserved = dvIn.getUint32(8, true);
-        const limit = ms.ramParams[6] ?? 3.0;
+        const limit = ms.ramParams[6] ?? MOCK_DEFAULT_PARAMS[6];
         if (reserved !== 0 || !Number.isFinite(reqT) || reqT < 0.0 || reqT > limit) {
           result = Result.InvalidValue;
         } else {
@@ -524,6 +524,7 @@ export class TransportManager {
             result = Result.NotReady;
           } else {
             ms.torqueEnabled = true;
+            ms.vTarget = 0.0;
             ms.pidIntegral = 0.0;
             ms.pidPrevError = 0.0;
             result = Result.Ok;
@@ -533,6 +534,7 @@ export class TransportManager {
           ms.torqueEnabled = false;
           ms.vTarget = 0.0;
           ms.pidIntegral = 0.0;
+          ms.pidPrevError = 0.0;
           result = Result.Ok;
           respVal = 0.0;
         }
@@ -578,7 +580,7 @@ export class TransportManager {
         const second = dvIn.getUint32(8, true);
         if (first !== 0 || second !== 0) {
           result = Result.InvalidValue;
-        } else if (ms.torqueEnabled || ms.vTarget > 0.0) {
+        } else if (ms.torqueEnabled || ms.vTarget !== 0.0) {
           result = Result.OutputActive;
           respVal = 0.0;
         } else {

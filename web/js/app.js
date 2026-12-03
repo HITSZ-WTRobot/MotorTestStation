@@ -19,6 +19,7 @@
     let isFeedbackValid = false;
     let activeMode = 'voltage'; // 'voltage' | 'torque'
     let deviceSyncPending = false;
+    let isExecutingSave = false;
 
     // 帧率与极值统计
     let liveFpsCounter = 0;
@@ -33,8 +34,8 @@
     // 参数 RAM 缓存 (6项下位机参数，均按 IEEE 754 float32 存储)
     const ramParams = {
         1: Math.fround(1.0),   // Kp
-        2: Math.fround(0.05),  // Ki
-        3: Math.fround(0.01),  // Kd
+        2: Math.fround(0.0),   // Ki
+        3: Math.fround(0.0),   // Kd
         4: Math.fround(0.01),  // Q
         5: Math.fround(0.01),  // R
         6: Math.fround(3.0)    // TorqueLimit
@@ -332,7 +333,7 @@
         if (!status.connected) {
             el.statusDot.className = 'status-dot';
             // 严格遵守 HANDOFF.md §1：断开串口不会自动停机，不能显示成“已停机”
-            const hadActiveOutput = isTorqueEnabled || appliedTargetV > 0.01;
+            const hadActiveOutput = isTorqueEnabled || appliedTargetV > 0.0;
             el.statusText.textContent = hadActiveOutput
                 ? '串口已断开 (注意: 下位机未自动停机!)'
                 : '未连接 (串口断开)';
@@ -365,6 +366,11 @@
             el.btnMock.classList.remove('btn-outline');
             el.btnMock.classList.add('btn-danger');
             el.btnMock.textContent = '停止仿真';
+            appliedTargetV = 0.0;
+            appliedTargetTorque = 0.0;
+            updateLoopStatusUI(false, true);
+            updateVoltageSyncBadge();
+            updateTorqueSyncBadge();
         } else {
             el.statusDot.className = 'status-dot connected';
             el.statusText.textContent = `已连接硬件 (${status.baudRate || 115200} 8N1)`;
@@ -632,6 +638,10 @@
 
     async function sendTargetVoltage(v) {
         const fVal = Math.fround(Math.max(0.0, Math.min(MotorProtocol.MAX_VOLTAGE, Number(v) || 0.0)));
+        if (isExecutingSave && fVal > 0.0) {
+            log('warn', '下发被拒绝：正在安全保存 Flash，禁止发送非零手动电压');
+            return false;
+        }
         if (isTorqueEnabled && fVal > 0.0) {
             log('warn', '下发被拒绝：当前扭矩闭环处于开启状态，禁止发送非零手动电压');
             return false;
@@ -646,14 +656,14 @@
                     updateLoopStatusUI(false, resp.feedbackValid);
                 }
                 updateVoltageSyncBadge();
-                log('info', `电压目标已生效: ${appliedTargetV.toFixed(2)} V`);
+                log('info', fVal === 0.0 ? '软件停机已确认 (0.00 V)' : `电压目标已生效: ${appliedTargetV.toFixed(2)} V`);
                 return true;
             } else {
-                log('warn', `电压设置未生效: ${resp.resultName}`);
+                log('warn', `${fVal === 0.0 ? '软件停机未确认' : '电压设置未生效'}: ${resp.resultName}`);
                 return false;
             }
         } catch (err) {
-            log('error', `设置电压异常: ${err.message}`);
+            log('error', `${fVal === 0.0 ? '软件停机未确认' : '设置电压异常'}: ${err.message}`);
             return false;
         }
     }
@@ -712,12 +722,20 @@
      * 开启或关闭扭矩闭环 (遵循 HANDOFF.md §6：开启前先下发用户确认的目标扭矩)
      */
     async function setTorqueLoopEnabled(enabled) {
+        if (enabled && isExecutingSave) {
+            log('warn', '正在安全保存 Flash，禁止开启扭矩闭环');
+            return;
+        }
         try {
             if (enabled) {
                 // 先下发当前用户确认的目标扭矩，等待成功应答后再开启闭环
                 const targetOk = await sendTargetTorque(draftTargetTorque);
                 if (!targetOk) {
                     log('warn', '目标扭矩下发未成功，已中止开启扭矩闭环');
+                    return;
+                }
+                if (isExecutingSave) {
+                    log('warn', '正在安全保存 Flash，禁止开启扭矩闭环');
                     return;
                 }
             }
@@ -728,16 +746,15 @@
                     appliedTargetV = 0.0;
                     updateVoltageSyncBadge();
                 }
-                log('info', `扭矩闭环已成功${enabled ? '【开启】' : '【关闭】'}`);
+                log('info', enabled ? '扭矩闭环已成功开启' : '扭矩闭环已关闭，软件停机已确认');
             } else {
-                log('warn', `扭矩闭环切换失败: ${resp.resultName}`);
+                log('warn', `${enabled ? '开启扭矩闭环失败' : '软件停机未确认'}: ${resp.resultName}`);
             }
         } catch (err) {
-            log('error', `切换闭环异常: ${err.message}`);
+            log('error', `${enabled ? '开启扭矩闭环异常' : '软件停机未确认'}: ${err.message}`);
         }
     }
 
-    let isExecutingSave = false;
     async function executeSafeSaveFlash() {
         if (isExecutingSave) return;
         if (!serial.isConnected && !serial.isMocking) {
@@ -770,6 +787,10 @@
         }
 
         isExecutingSave = true;
+        if (autoSyncThrottleTimer && latestAutoSyncTarget > 0.0) {
+            clearTimeout(autoSyncThrottleTimer);
+            autoSyncThrottleTimer = null;
+        }
         if (el.btnSaveFlash) {
             el.btnSaveFlash.disabled = true;
             el.btnSaveFlash.textContent = '正在保存到 Flash...';
@@ -785,7 +806,7 @@
             log('info', '【保存流程 1/4】发送软件停止指令 (SetVoltage 0V)，等待停机应答...');
             const stopResp = await reqQueue.enqueue(MotorProtocol.CommandType.SetVoltage, (seq) => MotorProtocol.encodeSetVoltage(0.0, seq));
             if (stopResp.result !== MotorProtocol.Result.Ok) {
-                throw new Error(`停止输出失败: ${stopResp.resultName}`);
+                throw new Error(`软件停机未确认: ${stopResp.resultName}`);
             }
             appliedTargetV = 0.0;
             updateVoltageSyncBadge();
@@ -832,32 +853,48 @@
                 3000
             );
 
-            const storageCode = Math.round(saveResp.value);
-            const storageMsg = MotorProtocol.StorageCodeNames[storageCode] || `Code ${storageCode}`;
+            const { Result, StorageCodeNames } = MotorProtocol;
+            if (saveResp.result === Result.OutputActive) {
+                throw new Error('未满足保存前置条件：下位机未确认输出已停止，未执行 Flash 保存');
+            }
+            if (saveResp.result !== Result.Ok && saveResp.result !== Result.StorageError) {
+                throw new Error(`Flash 保存被拒绝: ${saveResp.resultName}`);
+            }
 
-            if (saveResp.result === MotorProtocol.Result.Ok && storageCode === 0) {
-                log('info', `【保存流程 4/4】🎉 Flash 保存成功！(存储状态: ${storageMsg})`);
-                if (el.flashSaveBadge) {
-                    el.flashSaveBadge.textContent = '✓ 已保存到下位机 Flash';
-                    el.flashSaveBadge.style.color = 'var(--color-success)';
+            const storageCode = saveResp.value;
+            const storageMsg = StorageCodeNames[storageCode] || `Code ${storageCode}`;
+            if (saveResp.result === Result.StorageError) {
+                if (storageCode === 9) { // LockFailed
+                    const warning = 'Flash 记录已通过回读校验，但未确认 Flash 已重新上锁';
+                    log('warn', `【保存流程 4/4】${warning}`);
+                    if (el.flashSaveBadge) {
+                        el.flashSaveBadge.textContent = '⚠️ 已回读校验，Flash 上锁未确认';
+                        el.flashSaveBadge.style.color = 'var(--color-warning)';
+                    }
+                    alert(warning);
+                    return;
                 }
-                alert('🎉 下位机全部 6 项参数已成功持久化保存到 Flash！');
-            } else {
-                throw new Error(`Flash 存储返回异常: Result=${saveResp.resultName}, 存储码=${storageMsg}`);
+                throw new Error(`Flash 存储错误: ${storageCode === 0 ? '返回了不一致的存储码 0' : storageMsg}`);
             }
-        } catch (err) {
-            log('error', `保存中止: ${err.message}`);
+            if (storageCode !== 0) {
+                throw new Error(`Flash 保存应答的存储码不一致: ${storageMsg}`);
+            }
+
+            log('info', `【保存流程 4/4】🎉 Flash 保存成功！(存储状态: ${storageMsg})`);
             if (el.flashSaveBadge) {
-                if (step === 'save_flash' && String(err.message).includes('Timeout')) {
-                    // 严格遵循 HANDOFF.md §6 line 201：保存应答丢失时显示“结果未知”，提示人工确认，禁止盲目重试
-                    el.flashSaveBadge.textContent = '⚠️ 结果未知 (请人工核对)';
-                    el.flashSaveBadge.style.color = 'var(--color-warning)';
-                } else {
-                    el.flashSaveBadge.textContent = '✕ 保存未完成';
-                    el.flashSaveBadge.style.color = 'var(--color-error)';
-                }
+                el.flashSaveBadge.textContent = '✓ 已保存到下位机 Flash';
+                el.flashSaveBadge.style.color = 'var(--color-success)';
             }
-            alert(`保存未完成: ${err.message}`);
+            alert('🎉 下位机全部 6 项参数已成功持久化保存到 Flash！');
+        } catch (err) {
+            const unknown = step === 'save_flash' && String(err.message).includes('Timeout');
+            const message = unknown ? 'Flash 保存结果未知：未收到应答，请人工核对，不要盲目重试。' : `保存未完成: ${err.message}`;
+            log(unknown ? 'warn' : 'error', message);
+            if (el.flashSaveBadge) {
+                el.flashSaveBadge.textContent = unknown ? '⚠️ 结果未知 (请人工核对)' : '✕ 保存未完成';
+                el.flashSaveBadge.style.color = unknown ? 'var(--color-warning)' : 'var(--color-error)';
+            }
+            alert(message);
         } finally {
             isExecutingSave = false;
             if (el.btnSaveFlash) {
@@ -872,6 +909,7 @@
     let latestAutoSyncTarget = 0.0;
     function triggerAutoSyncVoltage(val) {
         if (!el.chkAutoSync || !el.chkAutoSync.checked) return;
+        if (isExecutingSave && val > 0.0) return;
         latestAutoSyncTarget = val;
         if (autoSyncThrottleTimer) return;
         autoSyncThrottleTimer = setTimeout(() => {
@@ -1158,7 +1196,7 @@
         if (el.btnStopTorque) {
             el.btnStopTorque.addEventListener('click', () => {
                 sendTargetVoltage(0.0);
-                log('warn', '【执行紧急软件停机】发送 0.00V 关闭扭矩闭环并停止 PWM');
+                log('warn', '【执行软件停机】下发目标电压 0.00 V，等待下位机确认');
             });
         }
 

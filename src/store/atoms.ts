@@ -65,8 +65,8 @@ export const torqueLimitAtom = atom<number>(3.0);
 // 4. 下位机 6 项 RAM 参数与编辑草稿
 export const ramParamsAtom = atom<Record<number, number>>({
   1: Math.fround(1.0),
-  2: Math.fround(0.05),
-  3: Math.fround(0.01),
+  2: 0.0,
+  3: 0.0,
   4: Math.fround(0.01),
   5: Math.fround(0.01),
   6: Math.fround(3.0),
@@ -74,8 +74,8 @@ export const ramParamsAtom = atom<Record<number, number>>({
 
 export const draftParamsAtom = atom<Record<number, string>>({
   1: '1.00',
-  2: '0.05',
-  3: '0.01',
+  2: '0.00',
+  3: '0.00',
   4: '0.0100',
   5: '0.0100',
   6: '3.00',
