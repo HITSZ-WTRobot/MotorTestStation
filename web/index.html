@@ -1270,6 +1270,9 @@ select:focus, input:focus {
 
     <!-- 主工作区 (460px 宽幅控制台 + 右侧遥测示波器大区) -->
     <main class="main-layout">
+        <div id="bootFaultBanner" hidden style="grid-column: 1 / -1;">
+            <div id="bootFaultMessage" class="status-pill warning" role="alert" style="font-size: 13px; font-weight: 700;"></div>
+        </div>
 
         <!-- 左侧控制栏 -->
         <aside class="sidebar-col">
@@ -1753,11 +1756,13 @@ select:focus, input:focus {
  * 协议规范（双向固定 14 字节小端对齐，CRC-16/CCITT-FALSE）：
  * [0] 帧头 0xA5
  * [1] 版本 0x01
- * [2] 操作码 / 消息类型 (下行 0x01~0x13，上行 0x81/0x82)
+ * [2] 操作码 / 消息类型 (下行 0x01~0x13，上行 0x81/0x82/0x83)
  * [3] 序列号 (0~255)
  * [4~7] word0 (小端 uint32 / float32)
  * [8~11] word1 (小端 uint32 / float32)
  * [12~13] CRC16 (低字节在前，小端)
+ * 0x83 启动故障：[3] 保留零值，[4] 启动阶段，[5] UART 子阶段，[6] 清理失败位图，
+ * [7] 保留零值，[8~11] 有符号原始状态 (小端 int32)。
  */
 
 (function (global) {
@@ -1771,6 +1776,7 @@ select:focus, input:focus {
     // 上行类型
     const TYPE_FEEDBACK = 0x81;
     const TYPE_COMMAND_RESPONSE = 0x82;
+    const TYPE_BOOT_FAULT = 0x83;
 
     // 下行命令类型
     const CommandType = Object.freeze({
@@ -1846,6 +1852,22 @@ select:focus, input:focus {
         8: 'VerifyFailed (回读校验不匹配)',
         9: 'LockFailed (Flash上锁失败)'
     });
+
+    const BootStepNames = [
+        null, '加载参数', '初始化 ADS1220', '校准 ADC', '启动 ADC DMA',
+        '等待偏置稳定', '等待偏置采样', '采集偏置样本', '初始化主机通信',
+        '配置滤波器', '注册 TIM2 回调', '注册 TIM3 回调', '启动 TIM2',
+        '启动 TIM3', '创建扭矩任务', '创建主机通信任务'
+    ];
+    const UartStepNames = [
+        null, 'UART 已启用', '检查 UART 配置', '注册 UART 接收回调',
+        '注册 UART 发送回调', '注册 UART 错误回调', '启动 UART 接收'
+    ];
+    const HalStatusNames = ['HAL_OK', 'HAL_ERROR', 'HAL_BUSY', 'HAL_TIMEOUT'];
+    const CleanupStepNames = [
+        '终止扭矩任务', '停止 TIM3', '停止 TIM2', '注销 TIM3 回调',
+        '注销 TIM2 回调', '中止 UART 接收', '停止 ADC DMA', '关闭 ADS1220'
+    ];
 
     // CRC-16/CCITT-FALSE 预计算查找表
     // Poly: 0x1021, Init: 0xFFFF, RefIn: false, RefOut: false, XorOut: 0x0000
@@ -1996,7 +2018,7 @@ select:focus, input:focus {
     // --- 上行帧解码函数 ---
 
     /**
-     * 通用上行帧解码器 (支持 0x81 测量反馈与 0x82 命令应答)
+     * 通用上行帧解码器 (0x81 测量反馈、0x82 命令应答、0x83 启动故障)
      * @param {Uint8Array} frame 
      * @returns {object|null}
      */
@@ -2055,6 +2077,39 @@ select:focus, input:focus {
                 rawBytes: new Uint8Array(frame),
                 timestamp: performance.now()
             };
+        } else if (type === TYPE_BOOT_FAULT) {
+            const step = frame[4];
+            if (seq !== 0 || step === 0 || frame[7] !== 0) return null;
+
+            const uartStep = frame[5];
+            const cleanupMask = frame[6];
+            const status = view.getInt32(8, true);
+            const isHalStatus = step === 3 || step === 4 || (step >= 10 && step <= 13) ||
+                (step === 8 && uartStep >= 3 && uartStep <= 5);
+            const halName = isHalStatus ? HalStatusNames[status] : null;
+
+            let message = `设备启动失败：${BootStepNames[step] || `未知启动阶段 (${step})`}`;
+            if (uartStep !== 0) {
+                message += `；UART 子阶段：${UartStepNames[uartStep] || `未知 UART 阶段 (${uartStep})`}`;
+            }
+            message += `；原始状态码：${status}${halName ? ` (${halName})` : ''}`;
+            if (cleanupMask !== 0) {
+                const failed = CleanupStepNames.filter((_, bit) => cleanupMask & (1 << bit));
+                message += `；清理失败：${failed.join('、')}`;
+            }
+
+            return {
+                valid: true,
+                type: 'bootFault',
+                seq,
+                step,
+                uartStep,
+                cleanupMask,
+                status,
+                message,
+                rawBytes: new Uint8Array(frame),
+                timestamp: performance.now()
+            };
         }
 
         return null;
@@ -2068,6 +2123,7 @@ select:focus, input:focus {
         constructor(handlers = {}) {
             this.onFeedback = handlers.onFeedback || handlers; // 兼容旧版单一回调
             this.onResponse = handlers.onResponse || null;
+            this.onBootFault = handlers.onBootFault || null;
             this.onError = handlers.onError || null;
 
             this.buffer = new Uint8Array(2048);
@@ -2112,9 +2168,9 @@ select:focus, input:focus {
                     continue;
                 }
 
-                // 检查是否为有效上行消息类型 (0x81 或 0x82)
+                // 检查是否为有效上行消息类型 (0x81、0x82 或 0x83)
                 const msgType = this.buffer[searchIdx + 2];
-                if (msgType !== TYPE_FEEDBACK && msgType !== TYPE_COMMAND_RESPONSE) {
+                if (msgType !== TYPE_FEEDBACK && msgType !== TYPE_COMMAND_RESPONSE && msgType !== TYPE_BOOT_FAULT) {
                     searchIdx++;
                     this.stats.syncDrops++;
                     continue;
@@ -2148,6 +2204,8 @@ select:focus, input:focus {
                     if (typeof this.onResponse === 'function') {
                         this.onResponse(decoded);
                     }
+                } else if (decoded.type === 'bootFault' && typeof this.onBootFault === 'function') {
+                    this.onBootFault(decoded);
                 }
 
                 searchIdx += FRAME_SIZE;
@@ -2180,6 +2238,7 @@ select:focus, input:focus {
         MAX_VOLTAGE,
         TYPE_FEEDBACK,
         TYPE_COMMAND_RESPONSE,
+        TYPE_BOOT_FAULT,
         CommandType,
         CommandNames,
         ParameterId,
@@ -3185,6 +3244,9 @@ select:focus, input:focus {
     let isFeedbackValid = false;
     let activeMode = 'voltage'; // 'voltage' | 'torque'
     let deviceSyncPending = false;
+    let startupFault = null;
+    const loggedBootFaults = new Set();
+    const bootFaultSendError = '设备启动失败，收到有效遥测前禁止发送命令';
     let isExecutingSave = false;
 
     // 帧率与极值统计
@@ -3267,8 +3329,11 @@ select:focus, input:focus {
                 const hex = MotorProtocol.bytesToHex(req.frame);
                 this.onLog('tx', `[TX #${req.seq}] ${MotorProtocol.CommandNames[req.cmdType] || req.cmdType} | ${hex}`);
 
+                if (this.inFlight !== req) return;
+
                 // 启动超时监控
                 this.timer = setTimeout(() => {
+                    this.timer = null;
                     const elapsed = Math.round(performance.now() - req.createdAt);
                     this.timedOutHistory.push({
                         seq: req.seq,
@@ -3288,6 +3353,7 @@ select:focus, input:focus {
                     this.processNext();
                 }, req.timeoutMs);
             } catch (err) {
+                if (this.inFlight !== req) return;
                 this.inFlight = null;
                 req.reject(err);
                 this.processNext();
@@ -3321,18 +3387,18 @@ select:focus, input:focus {
             return 'unmatched';
         }
 
-        clear() {
+        clear(reason = 'Queue cleared') {
             if (this.timer) {
                 clearTimeout(this.timer);
                 this.timer = null;
             }
             if (this.inFlight) {
-                this.inFlight.reject(new Error('Queue cleared'));
+                this.inFlight.reject(new Error(reason));
                 this.inFlight = null;
             }
             while (this.queue.length > 0) {
                 const r = this.queue.shift();
-                r.reject(new Error('Queue cleared'));
+                r.reject(new Error(reason));
             }
             this.timedOutHistory = [];
         }
@@ -3347,6 +3413,8 @@ select:focus, input:focus {
         btnQueryState: document.getElementById('btnQueryState'),
         statusDot: document.getElementById('statusDot'),
         statusText: document.getElementById('statusText'),
+        bootFaultBanner: document.getElementById('bootFaultBanner'),
+        bootFaultMessage: document.getElementById('bootFaultMessage'),
 
         // 控制组一：电压驱动
         sliderVoltage: document.getElementById('sliderVoltage'),
@@ -3446,7 +3514,10 @@ select:focus, input:focus {
 
     // 2. 初始化请求队列
     const reqQueue = new RequestQueue(
-        (frame) => serial.send(frame),
+        (frame) => {
+            if (startupFault !== null) throw new Error(bootFaultSendError);
+            return serial.send(frame);
+        },
         (level, msg) => log(level, msg),
         () => {
             // 请求超时后，标记状态为未知，停止自动同步，提示用户刷新状态
@@ -3457,7 +3528,7 @@ select:focus, input:focus {
         }
     );
 
-    // 3. 初始化解包器 (同时接收 0x81 与 0x82)
+    // 3. 初始化解包器 (接收测量反馈、命令应答与启动故障)
     const unpacker = new MotorProtocol.StreamUnpacker({
         onFeedback: (fb) => {
             handleFeedbackFrame(fb);
@@ -3465,6 +3536,7 @@ select:focus, input:focus {
         onResponse: (resp) => {
             handleResponseFrame(resp);
         },
+        onBootFault: handleBootFaultFrame,
         onError: (err) => {
             log('error', `[CRC校验失败] ${err.error || '数据帧损坏'}`);
             if (el.statCrcErrors) {
@@ -3478,16 +3550,23 @@ select:focus, input:focus {
     const serial = new SerialManager({
         baudRate: 115200,
         onData: (chunk) => {
+            if (!serial.isConnected && !serial.isMocking) return;
             unpacker.feed(chunk);
+            if (el.statRxFrames) el.statRxFrames.textContent = unpacker.stats.validFrames;
         },
         onStatusChange: (status) => {
+            clearBootFault();
+            loggedBootFaults.clear();
+            reqQueue.clear();
+            clearTimeout(autoSyncThrottleTimer);
+            autoSyncThrottleTimer = null;
+            unpacker.reset();
+            if (el.statRxFrames) el.statRxFrames.textContent = unpacker.stats.validFrames;
+            if (el.statCrcErrors) el.statCrcErrors.textContent = unpacker.stats.crcErrors;
+            deviceSyncPending = status.connected;
             updateConnectionUI(status);
             if (status.connected) {
-                deviceSyncPending = true;
                 log('info', '已建立物理串口链路，等待收到下位机首帧有效遥测后再执行参数同步...');
-            } else {
-                deviceSyncPending = false;
-                reqQueue.clear();
             }
         },
         onLog: (level, msg) => {
@@ -3630,7 +3709,40 @@ select:focus, input:focus {
         });
     }
 
+    function clearBootFault() {
+        if (startupFault === null) return;
+        startupFault = null;
+        el.bootFaultBanner.hidden = true;
+        el.bootFaultMessage.textContent = '';
+    }
+
+    function handleBootFaultFrame(fault) {
+        const newlyLatched = startupFault === null;
+        if (startupFault !== fault.message) {
+            startupFault = fault.message;
+            el.bootFaultBanner.hidden = false;
+            el.bootFaultMessage.textContent = fault.message;
+        }
+        if (newlyLatched) {
+            deviceSyncPending = false;
+            clearTimeout(autoSyncThrottleTimer);
+            autoSyncThrottleTimer = null;
+            reqQueue.clear(bootFaultSendError);
+        }
+
+        const key = `${fault.step}:${fault.uartStep}:${fault.cleanupMask}:${fault.status}`;
+        if (!loggedBootFaults.has(key)) {
+            loggedBootFaults.add(key);
+            log('error', `[RX 0x83] ${fault.message}`);
+        }
+    }
+
     function handleFeedbackFrame(fb) {
+        if (startupFault !== null) {
+            clearBootFault();
+            deviceSyncPending = true;
+        }
+
         liveFpsCounter++;
         const now = performance.now();
         if (now - lastFpsTime >= 1000) {
@@ -3668,7 +3780,6 @@ select:focus, input:focus {
 
         scope.pushData(fb.voltage, fb.torque, now);
 
-        if (el.statRxFrames) el.statRxFrames.textContent = unpacker.stats.validFrames;
         if (el.statCrcErrors) el.statCrcErrors.textContent = unpacker.stats.crcErrors;
 
         // 仅当勾选“打印周期测量帧 (0x81)”时才打印高频反馈，避免冲走关键命令与应答日志
@@ -3679,6 +3790,8 @@ select:focus, input:focus {
     }
 
     function handleResponseFrame(resp) {
+        if (startupFault !== null) return;
+
         const matchState = reqQueue.handleResponse(resp);
         if (matchState === 'late') {
             return;
@@ -4075,6 +4188,7 @@ select:focus, input:focus {
     let latestAutoSyncTarget = 0.0;
     function triggerAutoSyncVoltage(val) {
         if (!el.chkAutoSync || !el.chkAutoSync.checked) return;
+        if (startupFault !== null) return;
         if (isExecutingSave && val > 0.0) return;
         latestAutoSyncTarget = val;
         if (autoSyncThrottleTimer) return;

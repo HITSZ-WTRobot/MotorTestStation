@@ -19,6 +19,9 @@
     let isFeedbackValid = false;
     let activeMode = 'voltage'; // 'voltage' | 'torque'
     let deviceSyncPending = false;
+    let startupFault = null;
+    const loggedBootFaults = new Set();
+    const bootFaultSendError = '设备启动失败，收到有效遥测前禁止发送命令';
     let isExecutingSave = false;
 
     // 帧率与极值统计
@@ -101,8 +104,11 @@
                 const hex = MotorProtocol.bytesToHex(req.frame);
                 this.onLog('tx', `[TX #${req.seq}] ${MotorProtocol.CommandNames[req.cmdType] || req.cmdType} | ${hex}`);
 
+                if (this.inFlight !== req) return;
+
                 // 启动超时监控
                 this.timer = setTimeout(() => {
+                    this.timer = null;
                     const elapsed = Math.round(performance.now() - req.createdAt);
                     this.timedOutHistory.push({
                         seq: req.seq,
@@ -122,6 +128,7 @@
                     this.processNext();
                 }, req.timeoutMs);
             } catch (err) {
+                if (this.inFlight !== req) return;
                 this.inFlight = null;
                 req.reject(err);
                 this.processNext();
@@ -155,18 +162,18 @@
             return 'unmatched';
         }
 
-        clear() {
+        clear(reason = 'Queue cleared') {
             if (this.timer) {
                 clearTimeout(this.timer);
                 this.timer = null;
             }
             if (this.inFlight) {
-                this.inFlight.reject(new Error('Queue cleared'));
+                this.inFlight.reject(new Error(reason));
                 this.inFlight = null;
             }
             while (this.queue.length > 0) {
                 const r = this.queue.shift();
-                r.reject(new Error('Queue cleared'));
+                r.reject(new Error(reason));
             }
             this.timedOutHistory = [];
         }
@@ -181,6 +188,8 @@
         btnQueryState: document.getElementById('btnQueryState'),
         statusDot: document.getElementById('statusDot'),
         statusText: document.getElementById('statusText'),
+        bootFaultBanner: document.getElementById('bootFaultBanner'),
+        bootFaultMessage: document.getElementById('bootFaultMessage'),
 
         // 控制组一：电压驱动
         sliderVoltage: document.getElementById('sliderVoltage'),
@@ -280,7 +289,10 @@
 
     // 2. 初始化请求队列
     const reqQueue = new RequestQueue(
-        (frame) => serial.send(frame),
+        (frame) => {
+            if (startupFault !== null) throw new Error(bootFaultSendError);
+            return serial.send(frame);
+        },
         (level, msg) => log(level, msg),
         () => {
             // 请求超时后，标记状态为未知，停止自动同步，提示用户刷新状态
@@ -291,7 +303,7 @@
         }
     );
 
-    // 3. 初始化解包器 (同时接收 0x81 与 0x82)
+    // 3. 初始化解包器 (接收测量反馈、命令应答与启动故障)
     const unpacker = new MotorProtocol.StreamUnpacker({
         onFeedback: (fb) => {
             handleFeedbackFrame(fb);
@@ -299,6 +311,7 @@
         onResponse: (resp) => {
             handleResponseFrame(resp);
         },
+        onBootFault: handleBootFaultFrame,
         onError: (err) => {
             log('error', `[CRC校验失败] ${err.error || '数据帧损坏'}`);
             if (el.statCrcErrors) {
@@ -312,16 +325,23 @@
     const serial = new SerialManager({
         baudRate: 115200,
         onData: (chunk) => {
+            if (!serial.isConnected && !serial.isMocking) return;
             unpacker.feed(chunk);
+            if (el.statRxFrames) el.statRxFrames.textContent = unpacker.stats.validFrames;
         },
         onStatusChange: (status) => {
+            clearBootFault();
+            loggedBootFaults.clear();
+            reqQueue.clear();
+            clearTimeout(autoSyncThrottleTimer);
+            autoSyncThrottleTimer = null;
+            unpacker.reset();
+            if (el.statRxFrames) el.statRxFrames.textContent = unpacker.stats.validFrames;
+            if (el.statCrcErrors) el.statCrcErrors.textContent = unpacker.stats.crcErrors;
+            deviceSyncPending = status.connected;
             updateConnectionUI(status);
             if (status.connected) {
-                deviceSyncPending = true;
                 log('info', '已建立物理串口链路，等待收到下位机首帧有效遥测后再执行参数同步...');
-            } else {
-                deviceSyncPending = false;
-                reqQueue.clear();
             }
         },
         onLog: (level, msg) => {
@@ -464,7 +484,40 @@
         });
     }
 
+    function clearBootFault() {
+        if (startupFault === null) return;
+        startupFault = null;
+        el.bootFaultBanner.hidden = true;
+        el.bootFaultMessage.textContent = '';
+    }
+
+    function handleBootFaultFrame(fault) {
+        const newlyLatched = startupFault === null;
+        if (startupFault !== fault.message) {
+            startupFault = fault.message;
+            el.bootFaultBanner.hidden = false;
+            el.bootFaultMessage.textContent = fault.message;
+        }
+        if (newlyLatched) {
+            deviceSyncPending = false;
+            clearTimeout(autoSyncThrottleTimer);
+            autoSyncThrottleTimer = null;
+            reqQueue.clear(bootFaultSendError);
+        }
+
+        const key = `${fault.step}:${fault.uartStep}:${fault.cleanupMask}:${fault.status}`;
+        if (!loggedBootFaults.has(key)) {
+            loggedBootFaults.add(key);
+            log('error', `[RX 0x83] ${fault.message}`);
+        }
+    }
+
     function handleFeedbackFrame(fb) {
+        if (startupFault !== null) {
+            clearBootFault();
+            deviceSyncPending = true;
+        }
+
         liveFpsCounter++;
         const now = performance.now();
         if (now - lastFpsTime >= 1000) {
@@ -502,7 +555,6 @@
 
         scope.pushData(fb.voltage, fb.torque, now);
 
-        if (el.statRxFrames) el.statRxFrames.textContent = unpacker.stats.validFrames;
         if (el.statCrcErrors) el.statCrcErrors.textContent = unpacker.stats.crcErrors;
 
         // 仅当勾选“打印周期测量帧 (0x81)”时才打印高频反馈，避免冲走关键命令与应答日志
@@ -513,6 +565,8 @@
     }
 
     function handleResponseFrame(resp) {
+        if (startupFault !== null) return;
+
         const matchState = reqQueue.handleResponse(resp);
         if (matchState === 'late') {
             return;
@@ -909,6 +963,7 @@
     let latestAutoSyncTarget = 0.0;
     function triggerAutoSyncVoltage(val) {
         if (!el.chkAutoSync || !el.chkAutoSync.checked) return;
+        if (startupFault !== null) return;
         if (isExecutingSave && val > 0.0) return;
         latestAutoSyncTarget = val;
         if (autoSyncThrottleTimer) return;

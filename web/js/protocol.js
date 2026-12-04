@@ -6,11 +6,13 @@
  * 协议规范（双向固定 14 字节小端对齐，CRC-16/CCITT-FALSE）：
  * [0] 帧头 0xA5
  * [1] 版本 0x01
- * [2] 操作码 / 消息类型 (下行 0x01~0x13，上行 0x81/0x82)
+ * [2] 操作码 / 消息类型 (下行 0x01~0x13，上行 0x81/0x82/0x83)
  * [3] 序列号 (0~255)
  * [4~7] word0 (小端 uint32 / float32)
  * [8~11] word1 (小端 uint32 / float32)
  * [12~13] CRC16 (低字节在前，小端)
+ * 0x83 启动故障：[3] 保留零值，[4] 启动阶段，[5] UART 子阶段，[6] 清理失败位图，
+ * [7] 保留零值，[8~11] 有符号原始状态 (小端 int32)。
  */
 
 (function (global) {
@@ -24,6 +26,7 @@
     // 上行类型
     const TYPE_FEEDBACK = 0x81;
     const TYPE_COMMAND_RESPONSE = 0x82;
+    const TYPE_BOOT_FAULT = 0x83;
 
     // 下行命令类型
     const CommandType = Object.freeze({
@@ -99,6 +102,22 @@
         8: 'VerifyFailed (回读校验不匹配)',
         9: 'LockFailed (Flash上锁失败)'
     });
+
+    const BootStepNames = [
+        null, '加载参数', '初始化 ADS1220', '校准 ADC', '启动 ADC DMA',
+        '等待偏置稳定', '等待偏置采样', '采集偏置样本', '初始化主机通信',
+        '配置滤波器', '注册 TIM2 回调', '注册 TIM3 回调', '启动 TIM2',
+        '启动 TIM3', '创建扭矩任务', '创建主机通信任务'
+    ];
+    const UartStepNames = [
+        null, 'UART 已启用', '检查 UART 配置', '注册 UART 接收回调',
+        '注册 UART 发送回调', '注册 UART 错误回调', '启动 UART 接收'
+    ];
+    const HalStatusNames = ['HAL_OK', 'HAL_ERROR', 'HAL_BUSY', 'HAL_TIMEOUT'];
+    const CleanupStepNames = [
+        '终止扭矩任务', '停止 TIM3', '停止 TIM2', '注销 TIM3 回调',
+        '注销 TIM2 回调', '中止 UART 接收', '停止 ADC DMA', '关闭 ADS1220'
+    ];
 
     // CRC-16/CCITT-FALSE 预计算查找表
     // Poly: 0x1021, Init: 0xFFFF, RefIn: false, RefOut: false, XorOut: 0x0000
@@ -249,7 +268,7 @@
     // --- 上行帧解码函数 ---
 
     /**
-     * 通用上行帧解码器 (支持 0x81 测量反馈与 0x82 命令应答)
+     * 通用上行帧解码器 (0x81 测量反馈、0x82 命令应答、0x83 启动故障)
      * @param {Uint8Array} frame 
      * @returns {object|null}
      */
@@ -308,6 +327,39 @@
                 rawBytes: new Uint8Array(frame),
                 timestamp: performance.now()
             };
+        } else if (type === TYPE_BOOT_FAULT) {
+            const step = frame[4];
+            if (seq !== 0 || step === 0 || frame[7] !== 0) return null;
+
+            const uartStep = frame[5];
+            const cleanupMask = frame[6];
+            const status = view.getInt32(8, true);
+            const isHalStatus = step === 3 || step === 4 || (step >= 10 && step <= 13) ||
+                (step === 8 && uartStep >= 3 && uartStep <= 5);
+            const halName = isHalStatus ? HalStatusNames[status] : null;
+
+            let message = `设备启动失败：${BootStepNames[step] || `未知启动阶段 (${step})`}`;
+            if (uartStep !== 0) {
+                message += `；UART 子阶段：${UartStepNames[uartStep] || `未知 UART 阶段 (${uartStep})`}`;
+            }
+            message += `；原始状态码：${status}${halName ? ` (${halName})` : ''}`;
+            if (cleanupMask !== 0) {
+                const failed = CleanupStepNames.filter((_, bit) => cleanupMask & (1 << bit));
+                message += `；清理失败：${failed.join('、')}`;
+            }
+
+            return {
+                valid: true,
+                type: 'bootFault',
+                seq,
+                step,
+                uartStep,
+                cleanupMask,
+                status,
+                message,
+                rawBytes: new Uint8Array(frame),
+                timestamp: performance.now()
+            };
         }
 
         return null;
@@ -321,6 +373,7 @@
         constructor(handlers = {}) {
             this.onFeedback = handlers.onFeedback || handlers; // 兼容旧版单一回调
             this.onResponse = handlers.onResponse || null;
+            this.onBootFault = handlers.onBootFault || null;
             this.onError = handlers.onError || null;
 
             this.buffer = new Uint8Array(2048);
@@ -365,9 +418,9 @@
                     continue;
                 }
 
-                // 检查是否为有效上行消息类型 (0x81 或 0x82)
+                // 检查是否为有效上行消息类型 (0x81、0x82 或 0x83)
                 const msgType = this.buffer[searchIdx + 2];
-                if (msgType !== TYPE_FEEDBACK && msgType !== TYPE_COMMAND_RESPONSE) {
+                if (msgType !== TYPE_FEEDBACK && msgType !== TYPE_COMMAND_RESPONSE && msgType !== TYPE_BOOT_FAULT) {
                     searchIdx++;
                     this.stats.syncDrops++;
                     continue;
@@ -401,6 +454,8 @@
                     if (typeof this.onResponse === 'function') {
                         this.onResponse(decoded);
                     }
+                } else if (decoded.type === 'bootFault' && typeof this.onBootFault === 'function') {
+                    this.onBootFault(decoded);
                 }
 
                 searchIdx += FRAME_SIZE;
@@ -433,6 +488,7 @@
         MAX_VOLTAGE,
         TYPE_FEEDBACK,
         TYPE_COMMAND_RESPONSE,
+        TYPE_BOOT_FAULT,
         CommandType,
         CommandNames,
         ParameterId,

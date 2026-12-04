@@ -97,6 +97,8 @@ export function App() {
   const [selectedPort, setSelectedPort] = useAtom(selectedPortAtom);
   const [baudRate, setBaudRate] = useAtom(baudRateAtom);
   const [connStatus, setConnStatus] = useAtom(connectionStatusAtom);
+  const [bootFault, setBootFault] = React.useState<string | null>(null);
+  const bootFaultRef = React.useRef<string | null>(null);
 
   const [activeMode, setActiveMode] = useAtom(activeControlModeAtom);
 
@@ -129,6 +131,7 @@ export function App() {
   const logIdCounter = React.useRef(1);
 
   const deviceSyncPendingRef = React.useRef(false);
+  const autoSyncTimerRef = React.useRef<number | undefined>(undefined);
   const fpsCounterRef = React.useRef({ count: 0, lastTime: performance.now(), fps: 0 });
   const showRaw0x81Ref = React.useRef(showRaw0x81);
   React.useEffect(() => {
@@ -183,13 +186,14 @@ export function App() {
 
   const syncDeviceState = React.useCallback(async () => {
     const reqQueue = reqQueueRef.current;
-    if (!reqQueue) return;
+    if (!reqQueue || bootFaultRef.current) return;
 
     appendLog('info', '正在同步下位机状态与 6 项 RAM 参数...');
     try {
       const stResp = await reqQueue.enqueue(CommandType.GetState, (seq) =>
         encodeGetState(seq)
       );
+      if (bootFaultRef.current) return;
       if (stResp.result === Result.Ok) {
         const fTarget = Math.fround(stResp.value);
         setAppliedTorque(fTarget);
@@ -203,6 +207,7 @@ export function App() {
         const pResp = await reqQueue.enqueue(CommandType.GetParameter, (seq) =>
           encodeGetParameter(meta.id, seq)
         );
+        if (bootFaultRef.current) return;
         if (pResp.result === Result.Ok) {
           const fVal = Math.fround(pResp.value);
           nextRam[meta.id] = fVal;
@@ -218,14 +223,23 @@ export function App() {
       setFlashSaveStatus({ text: 'RAM 已同步', tone: 'idle' });
       appendLog('info', '已成功同步下位机全部状态与 6 项 RAM 参数');
     } catch (err: unknown) {
+      if (bootFaultRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       appendLog('warn', `同步未完全完成: ${msg}`);
     }
   }, [appendLog, setAppliedTorque, setDraftTorque, setTorqueLimit, setRamParams, setDraftParams, setFlashSaveStatus]);
 
   React.useEffect(() => {
+    const loggedBootFaults = new Set<string>();
+    let disposed = false;
     const unpacker = new StreamUnpacker({
       onFeedback: (fb) => {
+        if (bootFaultRef.current !== null) {
+          bootFaultRef.current = null;
+          setBootFault(null);
+          deviceSyncPendingRef.current = true;
+        }
+
         const now = performance.now();
         fpsCounterRef.current.count++;
         if (now - fpsCounterRef.current.lastTime >= 1000) {
@@ -265,6 +279,7 @@ export function App() {
         }
       },
       onResponse: (resp) => {
+        if (bootFaultRef.current !== null) return;
         const matchState = reqQueueRef.current?.handleResponse(resp);
         if (matchState === 'late') return;
 
@@ -279,6 +294,26 @@ export function App() {
           `#${resp.seq} ${resp.originalCmdName} → ${resp.resultName} [val=${resp.value.toFixed(4)} loop=${resp.torqueEnabled ? 'ON' : 'OFF'} fdb=${resp.feedbackValid ? 'OK' : 'WAIT'}] | ${hex}`
         );
       },
+      onBootFault: ({ message }) => {
+        setTelemetry((prev) => ({ ...prev, rxFrames: unpacker.stats.validFrames }));
+        if (bootFaultRef.current === message) return;
+
+        const wasLatched = bootFaultRef.current !== null;
+        bootFaultRef.current = message;
+        setBootFault(message);
+        if (!wasLatched) {
+          deviceSyncPendingRef.current = false;
+          clearTimeout(autoSyncTimerRef.current);
+          autoSyncTimerRef.current = undefined;
+          reqQueueRef.current?.clear();
+          setFeedbackValid(false);
+          setCommTimeoutWarning(false);
+        }
+        if (!loggedBootFaults.has(message)) {
+          loggedBootFaults.add(message);
+          appendLog('error', `下位机启动失败：${message}`);
+        }
+      },
       onError: (err) => {
         appendLog('error', `[CRC Error] ${err.error}`);
         setTelemetry((prev) => ({
@@ -289,8 +324,11 @@ export function App() {
     });
 
     const transport = new TransportManager({
-      onData: (chunk) => unpacker.feed(chunk),
+      onData: (chunk) => {
+        if (!disposed) unpacker.feed(chunk);
+      },
       onStatusChange: (st) => {
+        if (disposed) return;
         if (!st.connected) {
           const hadActive =
             appliedRef.current.torqueEnabled || appliedRef.current.appliedVoltage > 0.01;
@@ -303,6 +341,12 @@ export function App() {
             warning: hadActive,
           });
           deviceSyncPendingRef.current = false;
+          unpacker.reset();
+          loggedBootFaults.clear();
+          bootFaultRef.current = null;
+          setBootFault(null);
+          clearTimeout(autoSyncTimerRef.current);
+          autoSyncTimerRef.current = undefined;
           reqQueueRef.current?.clear();
           setTorqueEnabled(false);
           setFeedbackValid(false);
@@ -313,7 +357,7 @@ export function App() {
             label: st.label,
             warning: false,
           });
-          deviceSyncPendingRef.current = true;
+          deviceSyncPendingRef.current = bootFaultRef.current === null;
           if (st.mode === 'mock') setAppliedVoltage(0.0);
         }
       },
@@ -321,7 +365,12 @@ export function App() {
     });
 
     const reqQueue = new RequestQueue(
-      (frame) => transport.send(frame),
+      (frame) => {
+        if (bootFaultRef.current !== null) {
+          return Promise.reject(new Error('下位机启动失败，命令发送已暂停'));
+        }
+        return transport.send(frame);
+      },
       (lvl, msg) => appendLog(lvl, msg),
       () =>
         setTelemetry((prev) => ({
@@ -353,6 +402,9 @@ export function App() {
     );
 
     return () => {
+      disposed = true;
+      clearTimeout(autoSyncTimerRef.current);
+      autoSyncTimerRef.current = undefined;
       transport.disconnect();
       reqQueue.clear();
     };
@@ -477,7 +529,6 @@ export function App() {
     [appendLog, setAppliedVoltage, setTorqueEnabled, torqueEnabled]
   );
 
-  const autoSyncTimerRef = React.useRef<number | undefined>(undefined);
   const latestVoltageDraftRef = React.useRef(0.0);
   const updateVoltageDraft = (val: number, forceSend = false) => {
     const clamped = Math.round(Math.max(0.0, Math.min(MAX_VOLTAGE, Number(val) || 0.0)) * 100) / 100;
@@ -487,7 +538,7 @@ export function App() {
       clearTimeout(autoSyncTimerRef.current);
       autoSyncTimerRef.current = undefined;
       sendTargetVoltage(clamped);
-    } else if (autoSyncVoltage && !isSavingRef.current) {
+    } else if (autoSyncVoltage && !isSavingRef.current && bootFaultRef.current === null) {
       if (autoSyncTimerRef.current === undefined) {
         autoSyncTimerRef.current = window.setTimeout(() => {
           autoSyncTimerRef.current = undefined;
@@ -1094,6 +1145,14 @@ export function App() {
             </button>
           </div>
         </div>
+        {bootFault !== null && (
+          <div role="alert" aria-atomic="true" className="flex items-start gap-2 border-t border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-900">
+            <ShieldAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" />
+            <p>
+              <strong>下位机启动失败</strong>：{bootFault}。命令发送已暂停。
+            </p>
+          </div>
+        )}
       </header>
 
       {/* =====================================================================

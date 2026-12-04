@@ -11,6 +11,7 @@ export const MAX_VOLTAGE = 18.0;
 
 export const TYPE_FEEDBACK = 0x81;
 export const TYPE_COMMAND_RESPONSE = 0x82;
+export const TYPE_BOOT_FAULT = 0x83;
 
 export const CommandType = {
   SetVoltage: 0x01,
@@ -302,13 +303,79 @@ export interface DecodedResponseFrame {
   timestamp: number;
 }
 
+export interface DecodedBootFaultFrame {
+  valid: true;
+  type: 'bootFault';
+  seq: number;
+  step: number;
+  uartStep: number;
+  cleanupMask: number;
+  status: number;
+  message: string;
+  rawBytes: Uint8Array;
+  timestamp: number;
+}
+
 export interface DecodedErrorFrame {
   valid: false;
   error: string;
   rawBytes: Uint8Array;
 }
 
-export type DecodedFrame = DecodedFeedbackFrame | DecodedResponseFrame | DecodedErrorFrame;
+export type DecodedFrame = DecodedFeedbackFrame | DecodedResponseFrame | DecodedBootFaultFrame | DecodedErrorFrame;
+
+const BOOT_STEP_NAMES = [
+  '',
+  '加载参数',
+  '初始化 ADS1220',
+  '校准 ADC',
+  '启动 ADC DMA',
+  '等待偏置稳定',
+  '偏置采样延时',
+  '偏置采样',
+  '初始化主机通信',
+  '配置滤波器',
+  '注册 TIM2 回调',
+  '注册 TIM3 回调',
+  '启动 TIM2',
+  '启动 TIM3',
+  '创建扭矩任务',
+  '创建主机通信任务',
+];
+
+const UART_STEP_NAMES = [
+  '',
+  '已启动',
+  '检查配置',
+  '注册 RX 回调',
+  '注册 TX 回调',
+  '注册错误回调',
+  '启动接收',
+];
+
+const BOOT_CLEANUP_NAMES = [
+  '终止扭矩任务',
+  '停止 TIM3',
+  '停止 TIM2',
+  '注销 TIM3 回调',
+  '注销 TIM2 回调',
+  '终止 UART RX',
+  '停止 ADC DMA',
+  '关闭 ADS1220 电源',
+];
+
+const HAL_STATUS_NAMES = ['HAL_OK', 'HAL_ERROR', 'HAL_BUSY', 'HAL_TIMEOUT'];
+
+function describeBootFault(step: number, uartStep: number, cleanupMask: number, status: number): string {
+  const stepName = BOOT_STEP_NAMES[step] ?? '未知阶段';
+  const uart = uartStep === 0 ? '' : `；UART 阶段 ${uartStep}：${UART_STEP_NAMES[uartStep] ?? '未知阶段'}`;
+  const usesHalStatus = step === 3 || step === 4 || (step >= 10 && step <= 13) ||
+    (step === 8 && uartStep >= 3 && uartStep <= 5);
+  const halStatus = usesHalStatus ? HAL_STATUS_NAMES[status] : undefined;
+  const cleanup = cleanupMask === 0 ? '' : `；清理失败：${BOOT_CLEANUP_NAMES
+    .filter((_, bit) => (cleanupMask & (1 << bit)) !== 0).join('、')}`;
+  return `阶段 ${step}：${stepName}${uart}；原始状态码：${status}${halStatus ? ` (${halStatus})` : ''}${cleanup}`;
+}
 
 export function decodeFrame(frame: Uint8Array): DecodedFrame | null {
   if (!frame || frame.length !== FRAME_SIZE) return null;
@@ -364,6 +431,25 @@ export function decodeFrame(frame: Uint8Array): DecodedFrame | null {
       rawBytes: new Uint8Array(frame),
       timestamp: performance.now(),
     };
+  } else if (type === TYPE_BOOT_FAULT) {
+    const step = frame[4];
+    if (seq !== 0 || step === 0 || frame[7] !== 0) return null;
+
+    const uartStep = frame[5];
+    const cleanupMask = frame[6];
+    const status = view.getInt32(8, true);
+    return {
+      valid: true,
+      type: 'bootFault',
+      seq,
+      step,
+      uartStep,
+      cleanupMask,
+      status,
+      message: describeBootFault(step, uartStep, cleanupMask, status),
+      rawBytes: new Uint8Array(frame),
+      timestamp: performance.now(),
+    };
   }
 
   return null;
@@ -377,6 +463,7 @@ export class StreamUnpacker {
     validFrames: 0,
     feedbackFrames: 0,
     responseFrames: 0,
+    bootFaultFrames: 0,
     crcErrors: 0,
     syncDrops: 0,
   };
@@ -385,6 +472,7 @@ export class StreamUnpacker {
     private handlers: {
       onFeedback?: (fb: DecodedFeedbackFrame) => void;
       onResponse?: (resp: DecodedResponseFrame) => void;
+      onBootFault?: (fault: DecodedBootFaultFrame) => void;
       onError?: (err: DecodedErrorFrame) => void;
     }
   ) {}
@@ -425,7 +513,7 @@ export class StreamUnpacker {
       }
 
       const msgType = this.buffer[searchIdx + 2];
-      if (msgType !== TYPE_FEEDBACK && msgType !== TYPE_COMMAND_RESPONSE) {
+      if (msgType !== TYPE_FEEDBACK && msgType !== TYPE_COMMAND_RESPONSE && msgType !== TYPE_BOOT_FAULT) {
         searchIdx++;
         this.stats.syncDrops++;
         continue;
@@ -436,6 +524,7 @@ export class StreamUnpacker {
 
       if (!decoded) {
         searchIdx++;
+        this.stats.syncDrops++;
         continue;
       }
 
@@ -453,6 +542,9 @@ export class StreamUnpacker {
       } else if (decoded.type === 'response') {
         this.stats.responseFrames++;
         this.handlers.onResponse?.(decoded);
+      } else {
+        this.stats.bootFaultFrames++;
+        this.handlers.onBootFault?.(decoded);
       }
 
       searchIdx += FRAME_SIZE;
@@ -472,6 +564,7 @@ export class StreamUnpacker {
     this.stats.validFrames = 0;
     this.stats.feedbackFrames = 0;
     this.stats.responseFrames = 0;
+    this.stats.bootFaultFrames = 0;
     this.stats.crcErrors = 0;
     this.stats.syncDrops = 0;
   }

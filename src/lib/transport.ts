@@ -701,6 +701,7 @@ export class RequestQueue {
       this.onTxIncrement();
       const hex = bytesToHex(req.frame);
       this.onLog('tx', `[TX #${req.seq}] ${CommandNames[req.cmdType] || req.cmdType} | ${hex}`);
+      if (this.inFlight !== req) return;
 
       this.timer = window.setTimeout(() => {
         const elapsed = Math.round(performance.now() - req.createdAt);
@@ -722,6 +723,7 @@ export class RequestQueue {
         this.processNext();
       }, req.timeoutMs);
     } catch (err: unknown) {
+      if (this.inFlight !== req) return;
       this.inFlight = null;
       req.reject(err instanceof Error ? err : new Error(formatError(err)));
       this.processNext();
